@@ -175,7 +175,21 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
             $"--user={connectionBuilder.UserID} --single-transaction --routines --triggers " +
             $"--result-file=\"{backupFile}\" {connectionBuilder.Database}";
 
-        await RunProcessAsync("mariadb-dump", arguments, connectionBuilder.Password, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await RunProcessAsync("mariadb-dump", arguments, connectionBuilder.Password, cancellationToken).ConfigureAwait(false);
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            // Stock Jellyfin images do not ship the mariadb client tools.
+            // Skip the safety dump rather than blocking server migrations;
+            // external databases should have their own backup regimen anyway.
+            _logger.LogWarning(
+                "mariadb-dump is not available in this environment; skipping the pre-migration database backup. "
+                + "Take a manual dump of '{Database}' before upgrading if desired.",
+                connectionBuilder.Database);
+            return key;
+        }
 
         _logger.LogInformation("MySQL backup completed successfully: {BackupFile}", backupFile);
         return key;
