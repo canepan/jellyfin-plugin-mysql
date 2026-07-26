@@ -24,14 +24,6 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
 {
     private const string BackupFolderName = "MySqlBackups";
 
-    /// <summary>
-    /// InnoDB limits index keys to 3072 bytes = 768 utf8mb4 characters.
-    /// Unbounded string columns map to longtext, which cannot be indexed at
-    /// all, so indexed string columns without a max length get an index
-    /// prefix instead.
-    /// </summary>
-    private const int IndexPrefixLength = 255;
-
     private readonly ILogger<MySqlDatabaseProvider> _logger;
     private readonly IApplicationPaths _applicationPaths;
     private MySqlConnectionStringBuilder? _connectionBuilder;
@@ -93,25 +85,64 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
                 }
             }
 
-            // InnoDB cannot index longtext and caps key size; give unbounded
-            // string columns in indexes a prefix length instead of truncating
-            // the data itself.
+            // InnoDB caps index keys at 3072 bytes and cannot index longtext.
+            // With utf8mb4 (4 bytes/char) even a few varchar(255) columns in a
+            // composite index blow the limit, so budget the whole key: string
+            // columns get index prefixes sized to keep the total under the cap.
             foreach (var index in entityType.GetIndexes())
             {
-                var prefixLengths = new int[index.Properties.Count];
-                var needsPrefix = false;
-                for (var i = 0; i < index.Properties.Count; i++)
+                const int MaxIndexBytes = 3000; // headroom below InnoDB's 3072
+                const int BytesPerChar = 4;     // utf8mb4
+
+                var properties = index.Properties;
+                var stringPositions = new List<int>();
+                var nonStringBytes = 0;
+                for (var i = 0; i < properties.Count; i++)
                 {
-                    var property = index.Properties[i];
-                    if (property.ClrType == typeof(string) && property.GetMaxLength() is null)
+                    var clrType = Nullable.GetUnderlyingType(properties[i].ClrType) ?? properties[i].ClrType;
+                    if (clrType == typeof(string))
                     {
-                        prefixLengths[i] = IndexPrefixLength;
+                        stringPositions.Add(i);
+                    }
+                    else if (clrType == typeof(Guid))
+                    {
+                        nonStringBytes += 16;
+                    }
+                    else
+                    {
+                        nonStringBytes += 8; // int/long/bool/DateTime/enum: safe upper bound
+                    }
+                }
+
+                if (stringPositions.Count == 0)
+                {
+                    continue;
+                }
+
+                var budgetCharsPerString = Math.Max(32, (MaxIndexBytes - nonStringBytes) / BytesPerChar / stringPositions.Count);
+                var prefixLengths = new int[properties.Count];
+                var needsPrefix = false;
+                foreach (var i in stringPositions)
+                {
+                    var maxLength = properties[i].GetMaxLength();
+                    if (maxLength is null || maxLength > budgetCharsPerString)
+                    {
+                        prefixLengths[i] = budgetCharsPerString;
                         needsPrefix = true;
                     }
                 }
 
                 if (needsPrefix)
                 {
+                    if (index.IsUnique)
+                    {
+                        _logger.LogWarning(
+                            "Unique index on {Entity} ({Properties}) uses a {Chars}-char prefix; uniqueness is enforced on the prefix only",
+                            entityType.DisplayName(),
+                            string.Join(", ", properties.Select(p => p.Name)),
+                            budgetCharsPerString);
+                    }
+
                     index.SetPrefixLength(prefixLengths);
                 }
             }
