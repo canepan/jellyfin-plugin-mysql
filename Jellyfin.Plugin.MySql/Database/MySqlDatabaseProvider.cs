@@ -34,6 +34,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
 
     private readonly ILogger<MySqlDatabaseProvider> _logger;
     private readonly IApplicationPaths _applicationPaths;
+    private MySqlConnectionStringBuilder? _connectionBuilder;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="MySqlDatabaseProvider"/> class.
@@ -52,9 +53,15 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public void Initialise(DbContextOptionsBuilder options, DatabaseConfigurationOptions databaseConfiguration)
     {
-        var connectionBuilder = GetConnectionBuilder();
-        var connectionString = connectionBuilder.ToString();
+        // Prefer the ConnectionString from database.xml; fall back to MYSQL_* env vars.
+        var configuredConnectionString = databaseConfiguration.CustomProviderOptions?.ConnectionString;
+        _connectionBuilder = !string.IsNullOrWhiteSpace(configuredConnectionString)
+            ? new MySqlConnectionStringBuilder(configuredConnectionString)
+            : GetConnectionBuilderFromEnvironment();
 
+        LogSafeConnectionString(_connectionBuilder);
+
+        var connectionString = _connectionBuilder.ToString();
         var serverVersion = GetServerVersion(connectionString);
 
         options.UseMySql(connectionString, serverVersion, mySqlOptions =>
@@ -277,6 +284,19 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
 
     private MySqlConnectionStringBuilder GetConnectionBuilder()
     {
+        // Set by Initialise (from database.xml or environment); backup/restore
+        // paths can run before/without it, then fall back to the environment.
+        return _connectionBuilder ?? GetConnectionBuilderFromEnvironment();
+    }
+
+    private void LogSafeConnectionString(MySqlConnectionStringBuilder connectionBuilder)
+    {
+        var safeConnectionString = new MySqlConnectionStringBuilder(connectionBuilder.ToString()) { Password = string.Empty }.ToString();
+        _logger.LogInformation("MySQL connection string: {ConnectionString}", safeConnectionString);
+    }
+
+    private MySqlConnectionStringBuilder GetConnectionBuilderFromEnvironment()
+    {
         var connectionBuilder = new MySqlConnectionStringBuilder
         {
             Server = Environment.GetEnvironmentVariable("MYSQL_HOST") ?? "localhost",
@@ -284,7 +304,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
             Database = Environment.GetEnvironmentVariable("MYSQL_DB") ?? "jellyfin",
             UserID = Environment.GetEnvironmentVariable("MYSQL_USER") ?? "jellyfin",
             Password = Environment.GetEnvironmentVariable("MYSQL_PASSWORD")
-                ?? throw new InvalidOperationException("MySQL password must be provided via the MYSQL_PASSWORD environment variable"),
+                ?? throw new InvalidOperationException("MySQL connection not configured: set the ConnectionString in database.xml or the MYSQL_PASSWORD environment variable"),
             CharacterSet = "utf8mb4",
             DefaultCommandTimeout = uint.Parse(Environment.GetEnvironmentVariable("MYSQL_COMMAND_TIMEOUT") ?? "30", CultureInfo.InvariantCulture)
         };
@@ -294,9 +314,6 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         {
             connectionBuilder.SslMode = Enum.Parse<MySqlSslMode>(sslMode, ignoreCase: true);
         }
-
-        var safeConnectionString = new MySqlConnectionStringBuilder(connectionBuilder.ToString()) { Password = string.Empty }.ToString();
-        _logger.LogInformation("MySQL connection string: {ConnectionString}", safeConnectionString);
 
         return connectionBuilder;
     }
