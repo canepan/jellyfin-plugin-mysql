@@ -59,94 +59,44 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         options.UseMySql(connectionString, serverVersion, mySqlOptions =>
         {
             mySqlOptions.MigrationsAssembly(GetType().Assembly.FullName);
+            // Queries like /Items/Resume pass primitive collections (arrays
+            // of item types/ids). Pomelo requires the opt-in for such
+            // expressions; additionally inline parameterized collections as
+            // IN (...) constants so the JSON_TABLE parameter path (broken on
+            // MariaDB) is avoided.
+            // Order matters: each option call clones Pomelo's options
+            // extension, and in 9.0.0 the clone loses the primitive
+            // collections flag - so it must be set LAST.
+            mySqlOptions.TranslateParameterizedCollectionsToConstants();
+            mySqlOptions.EnablePrimitiveCollectionsSupport();
         });
+
+        // Applies index prefix lengths + UTC DateTime converters after the
+        // full entity model is built (see MySqlModelCustomizer).
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCustomizer, MySqlModelCustomizer>();
+
+        // Inlines EF.Parameter-wrapped collections as constants; Pomelo's
+        // parameter collection translation is broken (see
+        // MySqlQueryTranslationPreprocessorFactory).
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Query.IQueryTranslationPreprocessorFactory, MySqlQueryTranslationPreprocessorFactory>();
     }
 
     /// <inheritdoc/>
     public void OnModelCreating(ModelBuilder modelBuilder)
     {
-        // utf8mb4 for full unicode support; *_bin collation matches the
-        // case-sensitive comparison semantics of SQLite BINARY (the Pgsql
-        // provider does the same with the "C" collation).
+        // utf8mb4 for full unicode support. NOPAD binary collation matches
+        // SQLite BINARY semantics exactly: case-sensitive AND trailing-space
+        // sensitive. Plain utf8mb4_bin is PAD SPACE in MariaDB, which treats
+        // 'x' and 'x ' as duplicates in unique indexes - SQLite data contains
+        // such pairs. (MySQL 8 equivalent would be utf8mb4_0900_bin.)
         modelBuilder.HasCharSet("utf8mb4");
-        modelBuilder.UseCollation("utf8mb4_bin");
+        modelBuilder.UseCollation("utf8mb4_nopad_bin");
 
-        foreach (var entityType in modelBuilder.Model.GetEntityTypes())
-        {
-            foreach (var property in entityType.GetProperties())
-            {
-                // Store all DateTime values as UTC, matching the SQLite provider.
-                if (property.ClrType == typeof(DateTime) || property.ClrType == typeof(DateTime?))
-                {
-                    property.SetValueConverter(
-                        new ValueConverter<DateTime, DateTime>(
-                            v => v.ToUniversalTime(),
-                            v => DateTime.SpecifyKind(v, DateTimeKind.Utc)));
-                }
-            }
-
-            // InnoDB caps index keys at 3072 bytes and cannot index longtext.
-            // With utf8mb4 (4 bytes/char) even a few varchar(255) columns in a
-            // composite index blow the limit, so budget the whole key: string
-            // columns get index prefixes sized to keep the total under the cap.
-            foreach (var index in entityType.GetIndexes())
-            {
-                const int MaxIndexBytes = 3000; // headroom below InnoDB's 3072
-                const int BytesPerChar = 4;     // utf8mb4
-
-                var properties = index.Properties;
-                var stringPositions = new List<int>();
-                var nonStringBytes = 0;
-                for (var i = 0; i < properties.Count; i++)
-                {
-                    var clrType = Nullable.GetUnderlyingType(properties[i].ClrType) ?? properties[i].ClrType;
-                    if (clrType == typeof(string))
-                    {
-                        stringPositions.Add(i);
-                    }
-                    else if (clrType == typeof(Guid))
-                    {
-                        nonStringBytes += 16;
-                    }
-                    else
-                    {
-                        nonStringBytes += 8; // int/long/bool/DateTime/enum: safe upper bound
-                    }
-                }
-
-                if (stringPositions.Count == 0)
-                {
-                    continue;
-                }
-
-                var budgetCharsPerString = Math.Max(32, (MaxIndexBytes - nonStringBytes) / BytesPerChar / stringPositions.Count);
-                var prefixLengths = new int[properties.Count];
-                var needsPrefix = false;
-                foreach (var i in stringPositions)
-                {
-                    var maxLength = properties[i].GetMaxLength();
-                    if (maxLength is null || maxLength > budgetCharsPerString)
-                    {
-                        prefixLengths[i] = budgetCharsPerString;
-                        needsPrefix = true;
-                    }
-                }
-
-                if (needsPrefix)
-                {
-                    if (index.IsUnique)
-                    {
-                        _logger.LogWarning(
-                            "Unique index on {Entity} ({Properties}) uses a {Chars}-char prefix; uniqueness is enforced on the prefix only",
-                            entityType.DisplayName(),
-                            string.Join(", ", properties.Select(p => p.Name)),
-                            budgetCharsPerString);
-                    }
-
-                    index.SetPrefixLength(prefixLengths);
-                }
-            }
-        }
+        // NOTE: JellyfinDbContext invokes this hook BEFORE applying the
+        // entity configurations, so the model is still empty here. All
+        // entity-dependent adjustments (index prefix lengths, DateTime
+        // converters) live in MySqlModelFinalizingConvention, which runs
+        // when the model is complete (registered in ConfigureConventions).
     }
 
     /// <inheritdoc/>
