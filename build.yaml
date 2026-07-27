@@ -19,4 +19,4 @@ artifacts:
   - "Pomelo.EntityFrameworkCore.MySql.dll"
   - "MySqlConnector.dll"
 changelog: >
-  See https://github.com/OWNER/jellyfin-plugin-mysql/releases
+  See https://github.com/canepan/jellyfin-plugin-mysql/releases

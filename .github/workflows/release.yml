@@ -1,6 +1,6 @@
 # Builds the plugin zip with JPRM on tag push (v1.0.0.0), attaches it to a
 # GitHub Release, and updates manifest.json on the gh-pages branch so users
-# can add https://OWNER.github.io/REPO/manifest.json as a plugin repository.
+# can add https://canepan.github.io/REPO/manifest.json as a plugin repository.
 #
 # One-time setup: enable GitHub Pages for the repo, source = gh-pages branch.
 name: Release plugin
@@ -15,7 +15,7 @@ permissions:
 
 env:
   # Base URL where gh-pages content is served; zips are linked relative to it
-  REPO_URL: https://OWNER.github.io/jellyfin-plugin-mysql
+  REPO_URL: https://canepan.github.io/jellyfin-plugin-mysql
 
 jobs:
   release:
