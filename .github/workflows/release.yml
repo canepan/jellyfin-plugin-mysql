@@ -1,0 +1,79 @@
+# Builds the plugin zip with JPRM on tag push (v1.0.0.0), attaches it to a
+# GitHub Release, and updates manifest.json on the gh-pages branch so users
+# can add https://OWNER.github.io/REPO/manifest.json as a plugin repository.
+#
+# One-time setup: enable GitHub Pages for the repo, source = gh-pages branch.
+name: Release plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  # Base URL where gh-pages content is served; zips are linked relative to it
+  REPO_URL: https://OWNER.github.io/jellyfin-plugin-mysql
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Setup Python (for JPRM)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install JPRM
+        run: pip install jprm
+
+      - name: Determine version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Build plugin zip
+        run: |
+          mkdir -p artifacts
+          jprm --verbosity=debug plugin build . \
+            --output ./artifacts \
+            --dotnet-configuration Release \
+            --version "${{ steps.version.outputs.version }}"
+
+      - name: Fetch existing manifest from gh-pages
+        run: |
+          mkdir -p repo
+          if git fetch origin gh-pages 2>/dev/null; then
+            git show origin/gh-pages:manifest.json > repo/manifest.json || echo "[]" > repo/manifest.json
+          else
+            echo "[]" > repo/manifest.json
+          fi
+
+      - name: Add release to manifest
+        run: |
+          jprm --verbosity=debug repo add \
+            --url "${REPO_URL}" \
+            ./repo ./artifacts/*.zip
+
+      - name: Attach zip to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
+          generate_release_notes: true
+
+      - name: Publish manifest to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ./repo
+          keep_files: true

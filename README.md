@@ -1,0 +1,193 @@
+# Jellyfin MySQL Database Provider
+
+Experimental database provider plugin that lets **stock Jellyfin 10.11**
+use a **MySQL/MariaDB** server instead of the default SQLite database.
+
+Modeled on [JPVenson/Jellyfin.Pgsql](https://github.com/JPVenson/Jellyfin.Pgsql)
+(the reference implementation for Jellyfin's experimental external-database
+support), using the [Pomelo](https://github.com/PomeloFoundation/Pomelo.EntityFrameworkCore.MySql)
+EF Core provider.
+
+> **Status: experimental.** Built and tested against Jellyfin **10.11.11**.
+> The plugin embeds EF Core migrations generated for that exact server
+> version — do not use it with other versions without rebuilding.
+
+## Requirements
+
+- Docker (all build steps run in containers; no .NET SDK needed on the host)
+- A MySQL 8.x / MariaDB 10.6+ server (Galera clusters work; point the
+  connection at a single node or a VIP)
+- Jellyfin 10.11.11 (pin the image tag; do not use the floating `:10.11`)
+
+## Build
+
+All commands run from the repository root.
+
+### 1. Generate the EF Core migrations (first time only)
+
+The migrations create Jellyfin's schema on MySQL and are compiled into the
+plugin DLL. Without them the provider creates no tables.
+
+```bash
+./generate-migration.sh InitialCreate
+sudo chown -R "$USER": Jellyfin.Plugin.MySql   # files are written by the container as root
+```
+
+### 2. Build the plugin
+
+```bash
+docker run --rm -v "$PWD:/src" -w /src mcr.microsoft.com/dotnet/sdk:9.0 \
+  dotnet publish Jellyfin.Plugin.MySql/Jellyfin.Plugin.MySql.csproj -c Release -o /src/dist
+sudo chown -R "$USER": dist
+```
+
+`dist/` now contains `Jellyfin.Plugin.MySql.dll` plus its dependencies
+(`Pomelo.EntityFrameworkCore.MySql.dll`, `MySqlConnector.dll`, ...).
+
+Alternative: `docker build -t jellyfin-mysql:10.11 .` produces a ready-to-run
+image based on `jellyfin/jellyfin:10.11` with the plugin pre-installed and an
+entrypoint that re-installs it on every start (see `docker/entrypoint.sh`).
+
+## Deploy (stock Jellyfin image)
+
+### 1. Prepare the database
+
+```sql
+CREATE DATABASE jellyfin CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
+CREATE USER 'jellyfin'@'%' IDENTIFIED BY 'your_password';
+GRANT ALL PRIVILEGES ON jellyfin.* TO 'jellyfin'@'%';
+```
+
+(Restrict the user host pattern to your Jellyfin host/subnet where possible.
+If Jellyfin connects through a docker bridge published port on the same
+host, the connection arrives NAT-ed as the bridge gateway IP.)
+
+### 2. Install the plugin
+
+Copy the contents of `dist/` into a folder named `MySQL` inside Jellyfin's
+plugins directory, and add a `meta.json` so the plugin manager does not
+remove the folder as a broken install:
+
+```bash
+mkdir -p /path/to/jellyfin/config/plugins/MySQL
+cp dist/* /path/to/jellyfin/config/plugins/MySQL/
+cp meta.json.example /path/to/jellyfin/config/plugins/MySQL/meta.json
+```
+
+With docker compose, a read-only bind mount protects it from deletion:
+
+```yaml
+    volumes:
+      - ./plugins-mysql:/config/plugins/MySQL:ro
+```
+
+**Important:** the folder name must start with the `PluginName` configured
+in `database.xml` (`MySQL` below), and the DLLs must sit directly in that
+folder, not in a subdirectory.
+
+### 3. Configure `database.xml`
+
+Create/replace `<jellyfin config dir>/config/database.xml` (in the official
+docker image the config dir is `/config/config`):
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<DatabaseConfigurationOptions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <DatabaseType>PLUGIN_PROVIDER</DatabaseType>
+  <CustomProviderOptions>
+    <PluginAssembly>Jellyfin.Plugin.MySql.dll</PluginAssembly>
+    <PluginName>MySQL</PluginName>
+    <ConnectionString>Server=192.168.19.250;Port=13306;Database=jellyfin;User ID=jellyfin;Password=your_password;Character Set=utf8mb4</ConnectionString>
+  </CustomProviderOptions>
+  <LockingBehavior>NoLock</LockingBehavior>
+</DatabaseConfigurationOptions>
+```
+
+Notes:
+
+- `DatabaseType` must be the literal `PLUGIN_PROVIDER` — it is the keyword
+  that makes Jellyfin load an external provider assembly. Any other value is
+  looked up in the built-in provider list (SQLite only).
+- `PluginName` selects the plugin **folder** (prefix match); `PluginAssembly`
+  is the DLL file name inside it.
+- If `ConnectionString` is empty, the provider falls back to environment
+  variables: `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DB`, `MYSQL_USER`,
+  `MYSQL_PASSWORD`, `MYSQL_SSLMODE`, `MYSQL_COMMAND_TIMEOUT`.
+- Optional: `MYSQL_SERVER_VERSION` (e.g. `11.4.0-mariadb`, `8.0.36-mysql`)
+  skips the version-detection connection at startup.
+
+### 4. Start and verify
+
+```bash
+docker compose up -d && docker logs -f jellyfin 2>&1 | grep -iE 'mysql|plugin|migrat'
+```
+
+Expected startup sequence:
+
+1. `MySQL connection string: Server=...` (password stripped) — plugin loaded
+2. EF Core applies the embedded migrations — schema created
+3. Setup wizard on first run (empty database)
+
+Verify from the database side:
+
+```sql
+SHOW TABLES IN jellyfin;   -- BaseItems, Users, UserData, __EFMigrationsHistory, ...
+```
+
+## Migrating an existing SQLite instance
+
+Jellyfin 10.11's built-in backup is database-agnostic (JSON per table inside
+the archive), which makes it a migration vehicle:
+
+1. On the SQLite instance (same Jellyfin version!), Dashboard → Backups →
+   create a backup with the Database option enabled.
+2. Remove the SQLite database config from the archive so the restore cannot
+   flip the instance back: `zip -d jellyfin-backup-*.zip "Config/database.xml"`
+3. Switch the instance to this plugin (steps above), start it — schema is
+   created, setup wizard appears; do **not** complete the wizard.
+4. Dashboard → Backups → restore the archive. This purges the MySQL tables
+   and re-inserts all users, watch states and library data.
+5. If the next startup fails with migration errors: the restore replaced the
+   EF migration history with the SQLite one. Fix it (use the actual migration
+   id from `Jellyfin.Plugin.MySql/Database/Migrations/`):
+
+   ```sql
+   DELETE FROM jellyfin.__EFMigrationsHistory;
+   INSERT INTO jellyfin.__EFMigrationsHistory (MigrationId, ProductVersion)
+   VALUES ('<timestamp>_InitialCreate', '9.0.11');
+   ```
+
+## Backups
+
+- Jellyfin's built-in backup/restore (Dashboard → Backups) works fully
+  against MySQL — no external tools needed.
+- The provider additionally makes a safety dump via `mariadb-dump` before
+  server schema migrations (stored in `<data dir>/MySqlBackups/`). This
+  requires the mariadb client tools in the container — present in the
+  bundled `Dockerfile` image, absent in stock images. Standard `mariadb-dump`
+  cron jobs against the database server are recommended regardless.
+
+## Upgrading Jellyfin
+
+The plugin is version-coupled to the server. For a new Jellyfin release:
+
+1. Bump the `Jellyfin.Controller` / `Jellyfin.Model` package versions in
+   `Jellyfin.Plugin.MySql/Jellyfin.Plugin.MySql.csproj`
+2. Generate a new migration: `./generate-migration.sh <Name>`
+3. Rebuild, redeploy, update `targetAbi` in `build.yaml` / `meta.json`
+4. Only then upgrade the Jellyfin server
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `Jellyfin.Plugin.MySql/` | Plugin source (provider, design-time factory, migrations) |
+| `generate-migration.sh` | Dockerized `dotnet ef migrations add` |
+| `Dockerfile` | Optional: Jellyfin image with the plugin baked in |
+| `docker/` | Entrypoint + `database.xml` template for that image |
+| `build.yaml` | JPRM packaging definition (plugin catalog distribution) |
+| `.github/workflows/release.yml` | Tag push → zip + GitHub Release + `manifest.json` on gh-pages |
+
+## License
+
+GPL-3.0, derived from [Jellyfin.Pgsql](https://github.com/JPVenson/Jellyfin.Pgsql).
