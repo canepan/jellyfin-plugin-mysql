@@ -1,0 +1,20 @@
+[
+    {
+        "guid": "b6b12b0e-1e6b-4a0a-9d4f-2f7f4cb1a6d3",
+        "name": "MySQL Database",
+        "description": "Experimental database provider plugin that lets Jellyfin use a MySQL/MariaDB server instead of the default SQLite database. Requires manual configuration of config/database.xml and the MYSQL_* environment variables after installation; see the README. Built for a specific Jellyfin server version (see targetAbi).\n",
+        "overview": "MySQL/MariaDB database provider for Jellyfin",
+        "owner": "canepan",
+        "category": "General",
+        "versions": [
+            {
+                "version": "1.0.0.0",
+                "changelog": "See https://github.com/canepan/jellyfin-plugin-mysql/releases\n",
+                "targetAbi": "10.11.11.0",
+                "sourceUrl": "https://canepan.github.io/jellyfin-plugin-mysql/mysql-database/mysql-database_1.0.0.0.zip",
+                "checksum": "fcb409bcf86323d81fdfdccfa19a790a",
+                "timestamp": "2026-07-27T10:56:22Z"
+            }
+        ]
+    }
+]
