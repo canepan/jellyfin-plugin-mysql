@@ -139,23 +139,39 @@ SHOW TABLES IN jellyfin;   -- BaseItems, Users, UserData, __EFMigrationsHistory,
 Jellyfin 10.11's built-in backup is database-agnostic (JSON per table inside
 the archive), which makes it a migration vehicle:
 
-1. On the SQLite instance (same Jellyfin version!), Dashboard → Backups →
-   create a backup with the Database option enabled.
+1. On the SQLite instance, Dashboard → Backups → create a backup with the
+   Database option enabled. Same Jellyfin version as the target is best;
+   an older 10.11.x source also works (the restore only rejects backups
+   from a *newer* server, and the missing code migrations are applied
+   automatically afterwards).
 2. Remove the SQLite database config from the archive so the restore cannot
    flip the instance back: `zip -d jellyfin-backup-*.zip "Config/database.xml"`
 3. Switch the instance to this plugin (steps above), start it — schema is
    created, setup wizard appears; do **not** complete the wizard.
 4. Dashboard → Backups → restore the archive. This purges the MySQL tables
    and re-inserts all users, watch states and library data.
-5. If the next startup fails with migration errors: the restore replaced the
-   EF migration history with the SQLite one. Fix it (use the actual migration
-   id from `Jellyfin.Plugin.MySql/Database/Migrations/`):
+5. Restart. The restore replaces `__EFMigrationsHistory` with the source
+   instance's rows, which lack this plugin's schema migration — the plugin
+   detects this on startup (schema present but its own migrations
+   unrecorded) and re-stamps them automatically; look for
+   `Re-stamping N plugin migration(s) as applied` in the log.
+
+   With plugin builds that predate the self-heal, the next startup fails
+   with `Table 'ActivityLogs' already exists`. Fix it with a single insert
+   (use the actual migration id from
+   `Jellyfin.Plugin.MySql/Database/Migrations/`):
 
    ```sql
-   DELETE FROM jellyfin.__EFMigrationsHistory;
    INSERT INTO jellyfin.__EFMigrationsHistory (MigrationId, ProductVersion)
    VALUES ('<timestamp>_InitialCreate', '9.0.11');
    ```
+
+   **Do not delete the other rows.** They record Jellyfin's internal code
+   migrations; removing them makes the server replay legacy pre-10.9
+   migration routines against the restored data — at best crashing on the
+   missing SQLite files (`no such table: TypedBaseItems`), at worst
+   overwriting the freshly restored library. The leftover rows from the
+   source's SQLite schema migrations are inert and can stay.
 
 ## Backups
 

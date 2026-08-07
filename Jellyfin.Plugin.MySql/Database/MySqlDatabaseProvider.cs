@@ -144,6 +144,11 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public async Task<string> MigrationBackupFast(CancellationToken cancellationToken)
     {
+        // This hook runs before the server applies pending migrations, which
+        // makes it the right place to detect and repair a migration history
+        // table clobbered by Jellyfin's built-in backup restore.
+        await RepairMigrationHistoryAfterRestoreAsync(cancellationToken).ConfigureAwait(false);
+
         var key = DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
         var backupFolder = Path.Combine(_applicationPaths.DataPath, BackupFolderName);
         Directory.CreateDirectory(backupFolder);
@@ -230,6 +235,75 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         await dbContext.Database.ExecuteSqlRawAsync(string.Join('\n', statements)).ConfigureAwait(false);
 #pragma warning restore EF1002
         _logger.LogInformation("MySQL database tables purged successfully");
+    }
+
+    /// <summary>
+    /// Repairs <c>__EFMigrationsHistory</c> after a Jellyfin built-in backup restore.
+    /// The restore replaces the history table with the rows from the backup's source
+    /// instance. When that source ran on another provider (typically SQLite), the
+    /// plugin's own schema migrations vanish from the history while the schema itself
+    /// survives, so the next startup replays InitialCreate and fails with
+    /// "table already exists". The code-migration rows restored from the source are
+    /// valid and must be preserved (deleting them makes Jellyfin replay legacy
+    /// pre-10.9 routines against the restored data).
+    /// Detection: ALL plugin migrations pending (none recorded) while the schema
+    /// tables already exist. Genuine upgrades never match (earlier migrations are
+    /// recorded), and fresh databases never match (no tables yet).
+    /// </summary>
+    private async Task RepairMigrationHistoryAfterRestoreAsync(CancellationToken cancellationToken)
+    {
+        if (DbContextFactory is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var context = await DbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            await using (context.ConfigureAwait(false))
+            {
+                var allMigrations = context.Database.GetMigrations().ToList();
+                var pending = (await context.Database.GetPendingMigrationsAsync(cancellationToken).ConfigureAwait(false))
+                    .ToHashSet(StringComparer.Ordinal);
+                if (allMigrations.Count == 0 || pending.Count != allMigrations.Count || !allMigrations.All(pending.Contains))
+                {
+                    // Fresh install in progress, normal upgrade, or up to date.
+                    return;
+                }
+
+                var schemaTables = await context.Database
+                    .SqlQueryRaw<string>(
+                        "SELECT table_name AS `Value` FROM information_schema.tables "
+                        + "WHERE table_schema = DATABASE() AND table_name IN ('BaseItems', 'Users')")
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (schemaTables.Count < 2)
+                {
+                    // Genuinely empty database: let EF create the schema normally.
+                    return;
+                }
+
+                _logger.LogWarning(
+                    "The migration history has no record of this plugin's schema migrations but the schema already exists "
+                    + "(typical after restoring a Jellyfin backup taken on another database provider). "
+                    + "Re-stamping {Count} plugin migration(s) as applied.",
+                    allMigrations.Count);
+
+                var productVersion = typeof(DbContext).Assembly.GetName().Version?.ToString(3) ?? "9.0.0";
+                foreach (var migrationId in allMigrations)
+                {
+                    await context.Database.ExecuteSqlAsync(
+                        $"INSERT IGNORE INTO `__EFMigrationsHistory` (`MigrationId`, `ProductVersion`) VALUES ({migrationId}, {productVersion})",
+                        cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Never block the startup path on this check; if it failed because the
+            // database is unreachable, the migration itself will surface the error.
+            _logger.LogError(ex, "Could not verify/repair the migration history table");
+        }
     }
 
     private static ServerVersion GetServerVersion(string connectionString)
