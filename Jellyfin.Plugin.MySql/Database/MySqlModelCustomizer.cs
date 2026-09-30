@@ -126,6 +126,10 @@ internal sealed class MySqlModelCustomizer : ModelCustomizer
             // exceed their share.
             foreach (var index in entityType.GetIndexes())
             {
+                // MySQL/MariaDB have no partial indexes, and Jellyfin's filters
+                // are SQLite syntax ("PrimaryVersionId" IS NULL ...): index all rows.
+                index.SetFilter(null);
+
                 if (ApplyPrefixLengths(index))
                 {
                     prefixedIndexes++;

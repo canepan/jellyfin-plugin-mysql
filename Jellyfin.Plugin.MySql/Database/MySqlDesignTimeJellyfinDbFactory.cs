@@ -20,7 +20,7 @@ internal sealed class MySqlDesignTimeJellyfinDbFactory : IDesignTimeDbContextFac
             new MariaDbServerVersion(new System.Version(11, 4)),
             // Note: keep this the LAST builder call. Query-translation flags
             // (primitive collections etc.) are runtime-only and must not be
-            // set here: Pomelo 9.0.0's options cloning loses settings from
+            // set here: Pomelo's options cloning loses settings from
             // earlier calls, which breaks 'dotnet ef migrations add' with
             // "target project doesn't match your migrations assembly".
             f => f.MigrationsAssembly(GetType().Assembly));

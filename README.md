@@ -1,14 +1,15 @@
 # Jellyfin MySQL Database Provider
 
-Experimental database provider plugin that lets **stock Jellyfin 10.11**
+Experimental database provider plugin that lets **stock Jellyfin 12.1**
 use a **MySQL/MariaDB** server instead of the default SQLite database.
 
 Modeled on [JPVenson/Jellyfin.Pgsql](https://github.com/JPVenson/Jellyfin.Pgsql)
 (the reference implementation for Jellyfin's experimental external-database
-support), using the [Pomelo](https://github.com/PomeloFoundation/Pomelo.EntityFrameworkCore.MySql)
-EF Core provider.
+support), using [Microting's fork](https://github.com/microting/Pomelo.EntityFrameworkCore.MySql)
+of the Pomelo EF Core provider (upstream Pomelo has no EF Core 10 release).
 
-> **Status: experimental.** Built and tested against Jellyfin **10.11.11**.
+> **Status: experimental.** Built against Jellyfin **12.1.0** (.NET 10,
+> EF Core 10.0.11). Plugin 1.x targets Jellyfin 10.11.11.
 > The plugin embeds EF Core migrations generated for that exact server
 > version — do not use it with other versions without rebuilding.
 
@@ -17,7 +18,7 @@ EF Core provider.
 - Docker (all build steps run in containers; no .NET SDK needed on the host)
 - A MySQL 8.x / MariaDB 10.6+ server (Galera clusters work; point the
   connection at a single node or a VIP)
-- Jellyfin 10.11.11 (pin the image tag; do not use the floating `:10.11`)
+- Jellyfin 12.1.0 (pin the image tag; do not use the floating `:12`)
 
 ## Build
 
@@ -36,16 +37,16 @@ sudo chown -R "$USER": Jellyfin.Plugin.MySql   # files are written by the contai
 ### 2. Build the plugin
 
 ```bash
-docker run --rm -v "$PWD:/src" -w /src mcr.microsoft.com/dotnet/sdk:9.0 \
+docker run --rm -v "$PWD:/src" -w /src mcr.microsoft.com/dotnet/sdk:10.0 \
   dotnet publish Jellyfin.Plugin.MySql/Jellyfin.Plugin.MySql.csproj -c Release -o /src/dist
 sudo chown -R "$USER": dist
 ```
 
 `dist/` now contains `Jellyfin.Plugin.MySql.dll` plus its dependencies
-(`Pomelo.EntityFrameworkCore.MySql.dll`, `MySqlConnector.dll`, ...).
+(`Microting.EntityFrameworkCore.MySql.dll`, `MySqlConnector.dll`, ...).
 
-Alternative: `docker build -t jellyfin-mysql:10.11 .` produces a ready-to-run
-image based on `jellyfin/jellyfin:10.11` with the plugin pre-installed and an
+Alternative: `docker build -t jellyfin-mysql:12.1 .` produces a ready-to-run
+image based on `jellyfin/jellyfin:12.1` with the plugin pre-installed and an
 entrypoint that re-installs it on every start (see `docker/entrypoint.sh`).
 
 ## Deploy (stock Jellyfin image)
@@ -136,12 +137,12 @@ SHOW TABLES IN jellyfin;   -- BaseItems, Users, UserData, __EFMigrationsHistory,
 
 ## Migrating an existing SQLite instance
 
-Jellyfin 10.11's built-in backup is database-agnostic (JSON per table inside
+Jellyfin's built-in backup is database-agnostic (JSON per table inside
 the archive), which makes it a migration vehicle:
 
 1. On the SQLite instance, Dashboard → Backups → create a backup with the
    Database option enabled. Same Jellyfin version as the target is best;
-   an older 10.11.x source also works (the restore only rejects backups
+   an older source (e.g. 10.11.x) also works (the restore only rejects backups
    from a *newer* server, and the missing code migrations are applied
    automatically afterwards).
 2. Remove the SQLite database config from the archive so the restore cannot
@@ -163,7 +164,7 @@ the archive), which makes it a migration vehicle:
 
    ```sql
    INSERT INTO jellyfin.__EFMigrationsHistory (MigrationId, ProductVersion)
-   VALUES ('<timestamp>_InitialCreate', '9.0.11');
+   VALUES ('<timestamp>_InitialCreate', '10.0.11');
    ```
 
    **Do not delete the other rows.** They record Jellyfin's internal code
@@ -192,6 +193,33 @@ The plugin is version-coupled to the server. For a new Jellyfin release:
 2. Generate a new migration: `./generate-migration.sh <Name>`
 3. Rebuild, redeploy, update `targetAbi` in `build.yaml` / `meta.json`
 4. Only then upgrade the Jellyfin server
+
+### Upgrading from Jellyfin 10.11 (plugin 1.x)
+
+Jellyfin 12 rewrites a lot of the schema (Guid-typed `OwnerId` /
+`PrimaryVersionId`, new `LinkedChildren` table, orphan cleanups) with
+SQLite-specific data migrations that have no MySQL equivalent in this
+plugin. Do **not** point a 12.x server at a 10.11 MySQL database. Instead
+move the data through the database-agnostic backup:
+
+1. On 10.11 + plugin 1.x: Dashboard → Backups → create a backup with the
+   Database option enabled (and take a `mariadb-dump` for safety).
+2. Create a fresh, empty database (`CREATE DATABASE ... utf8mb4_nopad_bin`).
+3. Build plugin 2.x with a fresh migration
+   (`rm -rf Jellyfin.Plugin.MySql/Database/Migrations && ./generate-migration.sh InitialCreate`),
+   deploy it, point `database.xml` at the new database and start 12.1.
+4. Follow [Migrating an existing SQLite instance](#migrating-an-existing-sqlite-instance)
+   from step 2 with the 10.11 backup. Jellyfin applies its 12.x code
+   migrations after the restore.
+
+If the direct 10.11 → 12.1 restore misbehaves, go via SQLite instead:
+restore the 10.11 backup into a stock SQLite 10.11 instance, upgrade that
+to 12.1 (Jellyfin's own migrations convert the data), back it up, and
+restore that backup into 12.1 + MySQL.
+
+Known differences from SQLite on 12.x: Jellyfin's partial (filtered)
+indexes are created as full indexes, and the `lower(Name)` expression index
+on `Peoples` is not created (both only affect query performance).
 
 ## Repository layout
 

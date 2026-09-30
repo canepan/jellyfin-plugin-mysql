@@ -4,9 +4,10 @@
 set -e
 NAME="${1:?usage: ./generate-migration.sh <MigrationName>}"
 
-docker run --rm -v "$(pwd):/src" -w /src mcr.microsoft.com/dotnet/sdk:9.0 sh -c "
-    dotnet tool install --global dotnet-ef --version 9.0.11 >/dev/null &&
+docker run --rm -v "$(pwd):/src" -w /src mcr.microsoft.com/dotnet/sdk:10.0 sh -c "
+    dotnet tool install --global dotnet-ef --version 10.0.11 >/dev/null &&
     export PATH=\"\$PATH:/root/.dotnet/tools\" &&
+    dotnet restore Jellyfin.Plugin.MySql &&
     dotnet ef migrations add '$NAME' \
         --project Jellyfin.Plugin.MySql \
         --output-dir Database/Migrations \

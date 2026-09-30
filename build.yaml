@@ -2,9 +2,9 @@
 # https://github.com/oddstr13/jellyfin-plugin-repository-manager
 name: "MySQL Database"
 guid: "b6b12b0e-1e6b-4a0a-9d4f-2f7f4cb1a6d3"
-version: "1.0.0.0" # overridden by --version in CI (from the git tag)
-targetAbi: "10.11.11.0"
-framework: "net9.0"
+version: "2.0.0.0" # overridden by --version in CI (from the git tag)
+targetAbi: "12.1.0.0"
+framework: "net10.0"
 owner: "canepan"
 category: "General"
 overview: "MySQL/MariaDB database provider for Jellyfin"
@@ -16,7 +16,7 @@ description: >
   Built for a specific Jellyfin server version (see targetAbi).
 artifacts:
   - "Jellyfin.Plugin.MySql.dll"
-  - "Pomelo.EntityFrameworkCore.MySql.dll"
+  - "Microting.EntityFrameworkCore.MySql.dll"
   - "MySqlConnector.dll"
 changelog: >
   See https://github.com/canepan/jellyfin-plugin-mysql/releases

@@ -12,7 +12,6 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.Logging;
 using MySqlConnector;
-using Pomelo.EntityFrameworkCore.MySql.Infrastructure;
 
 namespace Jellyfin.Plugin.MySql.Database;
 
@@ -61,23 +60,27 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
             mySqlOptions.MigrationsAssembly(GetType().Assembly.FullName);
             // Queries like /Items/Resume pass primitive collections (arrays
             // of item types/ids). Pomelo requires the opt-in for such
-            // expressions; additionally inline parameterized collections as
-            // IN (...) constants so the JSON_TABLE parameter path (broken on
-            // MariaDB) is avoided.
+            // expressions; additionally translate parameterized collections
+            // as IN (@p1, @p2, ...) so the JSON_TABLE parameter path (broken
+            // on MariaDB) is avoided.
             // Order matters: each option call clones Pomelo's options
-            // extension, and in 9.0.0 the clone loses the primitive
-            // collections flag - so it must be set LAST.
-            mySqlOptions.TranslateParameterizedCollectionsToConstants();
+            // extension, and the clone loses the primitive collections
+            // flag - so it must be set LAST.
+            mySqlOptions.UseParameterizedCollectionMode(ParameterTranslationMode.MultipleParameters);
             mySqlOptions.EnablePrimitiveCollectionsSupport();
         });
+
+        // Jellyfin's code migrations run raw SQL with ANSI double-quoted
+        // identifiers (see MySqlAnsiQuotesCommandInterceptor).
+        options.AddInterceptors(MySqlAnsiQuotesCommandInterceptor.Instance);
 
         // Applies index prefix lengths + UTC DateTime converters after the
         // full entity model is built (see MySqlModelCustomizer).
         options.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCustomizer, MySqlModelCustomizer>();
 
-        // Inlines EF.Parameter-wrapped collections as constants; Pomelo's
-        // parameter collection translation is broken (see
-        // MySqlQueryTranslationPreprocessorFactory).
+        // Rewrites EF.Parameter-wrapped collections to EF.MultipleParameters;
+        // Pomelo's single-parameter (JSON_TABLE) collection translation is
+        // broken (see MySqlQueryTranslationPreprocessorFactory).
         options.ReplaceService<Microsoft.EntityFrameworkCore.Query.IQueryTranslationPreprocessorFactory, MySqlQueryTranslationPreprocessorFactory>();
     }
 
@@ -289,7 +292,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
                     + "Re-stamping {Count} plugin migration(s) as applied.",
                     allMigrations.Count);
 
-                var productVersion = typeof(DbContext).Assembly.GetName().Version?.ToString(3) ?? "9.0.0";
+                var productVersion = typeof(DbContext).Assembly.GetName().Version?.ToString(3) ?? "10.0.0";
                 foreach (var migrationId in allMigrations)
                 {
                     await context.Database.ExecuteSqlAsync(
