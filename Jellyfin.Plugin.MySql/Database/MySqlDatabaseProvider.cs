@@ -79,14 +79,6 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         // parameter collection translation is broken (see
         // MySqlQueryTranslationPreprocessorFactory).
         options.ReplaceService<Microsoft.EntityFrameworkCore.Query.IQueryTranslationPreprocessorFactory, MySqlQueryTranslationPreprocessorFactory>();
-
-        // Jellyfin's User.Permissions/User.Preferences navigations read through
-        // the shadow FKs (Permission_Permissions_Guid/Preference_Preferences_Guid),
-        // but inserts under this provider populate the sibling UserId column and
-        // leave the shadow FK NULL - so written rows are never read back, the
-        // server re-seeds defaults on every load and the tables grow without
-        // bound. This interceptor keeps both columns in agreement on every save.
-        options.AddInterceptors(new UserForeignKeyBackfillInterceptor());
     }
 
     /// <inheritdoc/>
@@ -141,6 +133,10 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
 
             _logger.LogInformation("MySQL database statistics refreshed successfully");
         }
+
+        // Install/refresh the user-link sync triggers and repair any legacy
+        // permission/preference rows. Idempotent; a no-op once healthy.
+        await UserLinkConsistency.EnsureAsync(DbContextFactory, _logger, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -156,6 +152,11 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         // makes it the right place to detect and repair a migration history
         // table clobbered by Jellyfin's built-in backup restore.
         await RepairMigrationHistoryAfterRestoreAsync(cancellationToken).ConfigureAwait(false);
+
+        // On an upgrade the schema already exists, so this is also a good point
+        // to install the user-link sync triggers and repair legacy rows.
+        // Idempotent and guarded; harmless (and a no-op) before the schema exists.
+        await UserLinkConsistency.EnsureAsync(DbContextFactory, _logger, cancellationToken).ConfigureAwait(false);
 
         var key = DateTime.UtcNow.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
         var backupFolder = Path.Combine(_applicationPaths.DataPath, BackupFolderName);

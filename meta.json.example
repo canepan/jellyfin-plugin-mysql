@@ -7,7 +7,7 @@
   "category": "General",
   "version": "1.0.2.0",
   "targetAbi": "10.11.11.0",
-  "changelog": "Fix unbounded growth of the Permissions/Preferences tables (slow homepage, failed searches, hanging logins): inserts now populate the shadow foreign key Jellyfin reads through, and existing databases are repaired once at startup",
+  "changelog": "Fix unbounded growth of the Permissions/Preferences tables (slow homepage, failed searches, hanging logins): database triggers keep the shadow foreign key Jellyfin reads through in sync with UserId, and existing databases are repaired via the provider maintenance hook",
   "timestamp": "2026-07-26T19:00:00Z",
   "status": "Active",
   "autoUpdate": false,

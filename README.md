@@ -210,42 +210,50 @@ left the shadow FK NULL, so written rows were never read back: the server saw
 each user as having no permissions, re-seeded the defaults on every update, and
 `UpdateUserAsync`'s clear-and-re-add never saw (so never deleted) the old rows.
 
-**Fix (1.0.2):** a save interceptor keeps `UserId` and the shadow FK in
-agreement on every write, and a one-time startup repair heals existing
-databases (consolidates the user id, deletes orphans, collapses duplicates to
-one row per `(UserId, Kind)`, and sets the shadow FK to match). The repair is
-guarded, so it runs only when needed and never again afterwards. Look for
-`Repaired user links in Permissions` / `Preferences` in the log on first start
-after upgrading.
+**Fix (1.0.2):** the plugin installs `BEFORE INSERT`/`BEFORE UPDATE` database
+triggers that mirror `UserId` onto the shadow FK (below EF, where it cannot be
+overridden), and a one-time repair that heals existing data (consolidates the
+user id, deletes orphans, collapses duplicates to one row per `(UserId, Kind)`,
+and sets the shadow FK to match). Both run from the provider's startup
+(`MigrationBackupFast`, on upgrade) and maintenance (`RunScheduledOptimisation`)
+hooks, so after installing 1.0.2 you can apply them immediately by running
+Dashboard -> Scheduled Tasks -> **Optimize database** once. Look for
+`user-link sync triggers are in place` and `Repaired user links in ...` in the
+log. The database user needs the `TRIGGER` privilege (`GRANT TRIGGER ON <db>.*`).
 
-If you cannot rebuild immediately, you can apply the same repair by hand (stop
-Jellyfin first, and back up the two tables):
+The repair is also safe to run by hand (stop Jellyfin first, back up the two
+tables). The fast way on a badly bloated table is a drop-and-swap, which removes
+the bulk as a DDL drop instead of row-by-row:
 
 ```sql
--- for both tables, with their respective shadow FK column:
---   Permissions -> Permission_Permissions_Guid
---   Preferences -> Preference_Preferences_Guid
-
+SET SESSION foreign_key_checks = 0;
 UPDATE Permissions SET UserId = Permission_Permissions_Guid
   WHERE UserId IS NULL AND Permission_Permissions_Guid IS NOT NULL;
-DELETE FROM Permissions WHERE UserId IS NULL;                 -- orphans
-DELETE FROM Permissions WHERE Id NOT IN                       -- duplicates, keep newest
-  (SELECT keep FROM (SELECT MAX(Id) AS keep FROM Permissions GROUP BY UserId, Kind) t);
-UPDATE Permissions SET Permission_Permissions_Guid = UserId
-  WHERE Permission_Permissions_Guid IS NULL OR Permission_Permissions_Guid <> UserId;
-
-UPDATE Preferences SET UserId = Preference_Preferences_Guid
-  WHERE UserId IS NULL AND Preference_Preferences_Guid IS NOT NULL;
-DELETE FROM Preferences WHERE UserId IS NULL;
-DELETE FROM Preferences WHERE Id NOT IN
-  (SELECT keep FROM (SELECT MAX(Id) AS keep FROM Preferences GROUP BY UserId, Kind) t);
-UPDATE Preferences SET Preference_Preferences_Guid = UserId
-  WHERE Preference_Preferences_Guid IS NULL OR Preference_Preferences_Guid <> UserId;
+CREATE TABLE Permissions_new LIKE Permissions;
+INSERT INTO Permissions_new
+  SELECT * FROM Permissions WHERE Id IN (SELECT keep FROM
+    (SELECT MIN(Id) AS keep FROM Permissions WHERE UserId IS NOT NULL GROUP BY UserId, Kind) t);
+UPDATE Permissions_new SET Permission_Permissions_Guid = UserId;
+RENAME TABLE Permissions TO Permissions_bak, Permissions_new TO Permissions;
+-- repeat the five statements for Preferences (Preference_Preferences_Guid)
+SET SESSION foreign_key_checks = 1;
+-- drop the _bak tables once the counts look right
 ```
 
-On a cluster, delete in batches (`... LIMIT 20000`, repeated) to keep the
-write-sets small. Note the hand-repair is a stopgap: without the 1.0.2 code the
-tables will start growing again on the next user update.
+And the triggers, if you want to install them by hand (they are what keeps the
+tables clean after the data is fixed):
+
+```sql
+DROP TRIGGER IF EXISTS Permissions_fk_sync_ins;
+CREATE TRIGGER Permissions_fk_sync_ins BEFORE INSERT ON Permissions FOR EACH ROW SET
+  NEW.Permission_Permissions_Guid = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid),
+  NEW.UserId = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid);
+DROP TRIGGER IF EXISTS Permissions_fk_sync_upd;
+CREATE TRIGGER Permissions_fk_sync_upd BEFORE UPDATE ON Permissions FOR EACH ROW SET
+  NEW.Permission_Permissions_Guid = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid),
+  NEW.UserId = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid);
+-- repeat for Preferences / Preference_Preferences_Guid (triggers Preferences_fk_sync_ins/upd)
+```
 
 ## Repository layout
 
