@@ -79,6 +79,14 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         // parameter collection translation is broken (see
         // MySqlQueryTranslationPreprocessorFactory).
         options.ReplaceService<Microsoft.EntityFrameworkCore.Query.IQueryTranslationPreprocessorFactory, MySqlQueryTranslationPreprocessorFactory>();
+
+        // Jellyfin's User.Permissions/User.Preferences navigations read through
+        // the shadow FKs (Permission_Permissions_Guid/Preference_Preferences_Guid),
+        // but inserts under this provider populate the sibling UserId column and
+        // leave the shadow FK NULL - so written rows are never read back, the
+        // server re-seeds defaults on every load and the tables grow without
+        // bound. This interceptor keeps both columns in agreement on every save.
+        options.AddInterceptors(new UserForeignKeyBackfillInterceptor());
     }
 
     /// <inheritdoc/>

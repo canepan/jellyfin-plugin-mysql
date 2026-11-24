@@ -193,6 +193,60 @@ The plugin is version-coupled to the server. For a new Jellyfin release:
 3. Rebuild, redeploy, update `targetAbi` in `build.yaml` / `meta.json`
 4. Only then upgrade the Jellyfin server
 
+## Troubleshooting
+
+### Runaway `Permissions` / `Preferences` tables (slow homepage, empty searches, hanging logins)
+
+Builds before **1.0.2** could grow the `Permissions` and `Preferences` tables
+without bound — hundreds of thousands of rows for a handful of users — which
+makes every login and homepage load scan huge tables (symptoms: slow or
+crashing clients, searches returning nothing, logins that hang).
+
+Cause: Jellyfin's `User.Permissions`/`User.Preferences` navigations are mapped
+(in core) to the shadow foreign keys `Permission_Permissions_Guid` /
+`Preference_Preferences_Guid`, and every `.Include(...)` reads through them.
+Under this provider inserts populated the sibling `UserId` column instead and
+left the shadow FK NULL, so written rows were never read back: the server saw
+each user as having no permissions, re-seeded the defaults on every update, and
+`UpdateUserAsync`'s clear-and-re-add never saw (so never deleted) the old rows.
+
+**Fix (1.0.2):** a save interceptor keeps `UserId` and the shadow FK in
+agreement on every write, and a one-time startup repair heals existing
+databases (consolidates the user id, deletes orphans, collapses duplicates to
+one row per `(UserId, Kind)`, and sets the shadow FK to match). The repair is
+guarded, so it runs only when needed and never again afterwards. Look for
+`Repaired user links in Permissions` / `Preferences` in the log on first start
+after upgrading.
+
+If you cannot rebuild immediately, you can apply the same repair by hand (stop
+Jellyfin first, and back up the two tables):
+
+```sql
+-- for both tables, with their respective shadow FK column:
+--   Permissions -> Permission_Permissions_Guid
+--   Preferences -> Preference_Preferences_Guid
+
+UPDATE Permissions SET UserId = Permission_Permissions_Guid
+  WHERE UserId IS NULL AND Permission_Permissions_Guid IS NOT NULL;
+DELETE FROM Permissions WHERE UserId IS NULL;                 -- orphans
+DELETE FROM Permissions WHERE Id NOT IN                       -- duplicates, keep newest
+  (SELECT keep FROM (SELECT MAX(Id) AS keep FROM Permissions GROUP BY UserId, Kind) t);
+UPDATE Permissions SET Permission_Permissions_Guid = UserId
+  WHERE Permission_Permissions_Guid IS NULL OR Permission_Permissions_Guid <> UserId;
+
+UPDATE Preferences SET UserId = Preference_Preferences_Guid
+  WHERE UserId IS NULL AND Preference_Preferences_Guid IS NOT NULL;
+DELETE FROM Preferences WHERE UserId IS NULL;
+DELETE FROM Preferences WHERE Id NOT IN
+  (SELECT keep FROM (SELECT MAX(Id) AS keep FROM Preferences GROUP BY UserId, Kind) t);
+UPDATE Preferences SET Preference_Preferences_Guid = UserId
+  WHERE Preference_Preferences_Guid IS NULL OR Preference_Preferences_Guid <> UserId;
+```
+
+On a cluster, delete in batches (`... LIMIT 20000`, repeated) to keep the
+write-sets small. Note the hand-repair is a stopgap: without the 1.0.2 code the
+tables will start growing again on the next user update.
+
 ## Repository layout
 
 | Path | Purpose |
