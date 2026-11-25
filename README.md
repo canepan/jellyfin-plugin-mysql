@@ -202,28 +202,58 @@ without bound — hundreds of thousands of rows for a handful of users — which
 makes every login and homepage load scan huge tables (symptoms: slow or
 crashing clients, searches returning nothing, logins that hang).
 
-Cause: Jellyfin's `User.Permissions`/`User.Preferences` navigations are mapped
-(in core) to the shadow foreign keys `Permission_Permissions_Guid` /
-`Preference_Preferences_Guid`, and every `.Include(...)` reads through them.
-Under this provider inserts populated the sibling `UserId` column instead and
-left the shadow FK NULL, so written rows were never read back: the server saw
-each user as having no permissions, re-seeded the defaults on every update, and
-`UpdateUserAsync`'s clear-and-re-add never saw (so never deleted) the old rows.
+Cause: Jellyfin reads a user's permissions/preferences through the `UserId`
+column. Under this provider, writes could leave `UserId` NULL (the user id ended
+up only in the sibling shadow column `Permission_Permissions_Guid` /
+`Preference_Preferences_Guid`, e.g. after the SQLite->MySQL migration), so the
+server saw each user as having no permissions, re-seeded the defaults on every
+load, and never cleaned up the old invisible rows. The tables grew without
+bound, and scanning them is what makes logins, the homepage and search crawl.
 
-**Fix (1.0.2):** the plugin installs `BEFORE INSERT`/`BEFORE UPDATE` database
-triggers that mirror `UserId` onto the shadow FK (below EF, where it cannot be
-overridden), and a one-time repair that heals existing data (consolidates the
-user id, deletes orphans, collapses duplicates to one row per `(UserId, Kind)`,
-and sets the shadow FK to match). Both run from the provider's startup
-(`MigrationBackupFast`, on upgrade) and maintenance (`RunScheduledOptimisation`)
-hooks, so after installing 1.0.2 you can apply them immediately by running
-Dashboard -> Scheduled Tasks -> **Optimize database** once. Look for
-`user-link sync triggers are in place` and `Repaired user links in ...` in the
-log. The database user needs the `TRIGGER` privilege (`GRANT TRIGGER ON <db>.*`).
+**Status:** a non-destructive repair ships in the provider and runs from its
+startup (`MigrationBackupFast`) and maintenance (`RunScheduledOptimisation`)
+hooks: it ensures `UserId` is populated, drops orphans, and collapses duplicates
+to one row per `(UserId, Kind)`. Run Dashboard -> Scheduled Tasks -> **Optimize
+database** to apply it, and look for `Repaired user links in ...` in the log.
 
-The repair is also safe to run by hand (stop Jellyfin first, back up the two
-tables). The fast way on a badly bloated table is a drop-and-swap, which removes
-the bulk as a DDL drop instead of row-by-row:
+The underlying cause is in Jellyfin **core**, not this plugin: `UpdateUserAsync`
+replaces a user's permissions with `Permissions.Clear()` followed by re-adds,
+and because the `UserId` foreign key is optional, EF *nulls* `UserId` on the old
+rows (orphaning them) instead of deleting them. Core then reads by `UserId`, so
+the orphans are invisible and accumulate. A database *provider plugin* cannot
+safely change that relationship's delete behaviour: forcing it `required` +
+`Cascade` is reset by EF's conventions (or destabilises the host), and
+column-mirroring triggers either collide with the `IX_Permissions_UserId_Kind`
+unique index during the clear-and-re-add or, if they null `UserId`, wipe every
+user's permissions. So the plugin's role is to **sweep the orphans**, and the
+practical fix is to run that sweep often. The real fix belongs upstream in how
+core replaces permissions (it would help the PostgreSQL provider too).
+
+**Keep the sweep frequent.** Set the **Optimize database** scheduled task to a
+short interval (e.g. every few hours) so orphaned rows are cleared before they
+pile up. If you prefer a cleanup that is independent of Jellyfin's scheduler
+(useful when several Jellyfin instances share the database), schedule it in
+MariaDB itself with an EVENT:
+
+```sql
+SET GLOBAL event_scheduler = ON;            -- and `event_scheduler = ON` in my.cnf on each node
+CREATE EVENT IF NOT EXISTS jellyfin_sweep_orphans
+  ON SCHEDULE EVERY 1 HOUR
+  DO BEGIN
+    DELETE FROM jellyfin.Permissions WHERE UserId IS NULL;
+    DELETE FROM jellyfin.Preferences WHERE UserId IS NULL;
+  END;
+```
+
+Replace `jellyfin` with your database name, and grant the `EVENT` privilege to
+whoever creates it. On a Galera cluster the event runs on whichever node has the
+scheduler enabled, and the deletes replicate normally; enabling it on every node
+is harmless (the `WHERE UserId IS NULL` deletes are idempotent). Removing it is
+`DROP EVENT jellyfin_sweep_orphans;`.
+
+To clean the tables by hand (stop Jellyfin first, back up the two tables). The
+fast way on a badly bloated table is a drop-and-swap, which removes the bulk as
+a DDL drop instead of row-by-row, keeping `UserId` populated:
 
 ```sql
 SET SESSION foreign_key_checks = 0;
@@ -240,20 +270,9 @@ SET SESSION foreign_key_checks = 1;
 -- drop the _bak tables once the counts look right
 ```
 
-And the triggers, if you want to install them by hand (they are what keeps the
-tables clean after the data is fixed):
-
-```sql
-DROP TRIGGER IF EXISTS Permissions_fk_sync_ins;
-CREATE TRIGGER Permissions_fk_sync_ins BEFORE INSERT ON Permissions FOR EACH ROW SET
-  NEW.Permission_Permissions_Guid = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid),
-  NEW.UserId = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid);
-DROP TRIGGER IF EXISTS Permissions_fk_sync_upd;
-CREATE TRIGGER Permissions_fk_sync_upd BEFORE UPDATE ON Permissions FOR EACH ROW SET
-  NEW.Permission_Permissions_Guid = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid),
-  NEW.UserId = COALESCE(NEW.UserId, NEW.Permission_Permissions_Guid);
--- repeat for Preferences / Preference_Preferences_Guid (triggers Preferences_fk_sync_ins/upd)
-```
+Do **not** null `UserId` and do **not** add column-mirroring triggers — Jellyfin
+reads through `UserId`, so a NULL there makes every user appear to have no
+permissions (only "Playlists" visible, no dashboard).
 
 ## Repository layout
 
