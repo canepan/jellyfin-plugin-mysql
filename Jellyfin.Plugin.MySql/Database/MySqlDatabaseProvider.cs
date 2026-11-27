@@ -9,15 +9,16 @@ using Jellyfin.Database.Implementations;
 using Jellyfin.Database.Implementations.DbConfiguration;
 using MediaBrowser.Common.Configuration;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
-using Pomelo.EntityFrameworkCore.MySql.Infrastructure;
+using MySql.Data.MySqlClient;
+using MySql.EntityFrameworkCore.Extensions;
 
 namespace Jellyfin.Plugin.MySql.Database;
 
 /// <summary>
-/// Configures jellyfin to use a MySQL/MariaDB database.
+/// Configures jellyfin to use a MySQL database.
 /// </summary>
 [JellyfinDatabaseProviderKey("Jellyfin-MySql")]
 public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
@@ -53,30 +54,23 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
 
         LogSafeConnectionString(_connectionBuilder);
 
-        var connectionString = _connectionBuilder.ToString();
-        var serverVersion = GetServerVersion(connectionString);
+        // The provider detects the server version itself (there is no version
+        // parameter on UseMySQL), so the first connection is opened while the
+        // EF services are being built rather than lazily on first query.
+        options.UseMySQL(_connectionBuilder.ConnectionString);
 
-        options.UseMySql(connectionString, serverVersion, mySqlOptions =>
-        {
-            mySqlOptions.MigrationsAssembly(GetType().Assembly.FullName);
-            // Queries like /Items/Resume pass primitive collections (arrays
-            // of item types/ids). Pomelo requires the opt-in for such
-            // expressions; additionally inline parameterized collections as
-            // IN (...) constants so the JSON_TABLE parameter path (broken on
-            // MariaDB) is avoided.
-            // Order matters: each option call clones Pomelo's options
-            // extension, and in 9.0.0 the clone loses the primitive
-            // collections flag - so it must be set LAST.
-            mySqlOptions.TranslateParameterizedCollectionsToConstants();
-            mySqlOptions.EnablePrimitiveCollectionsSupport();
-        });
+        // The plugin owns the migrations for this provider, so they must not be
+        // looked up in the Jellyfin assembly (the MySQL provider has no
+        // MigrationsAssembly hook of its own).
+        MySqlMigrationsAssembly.Use(options, GetType().Assembly);
 
         // Applies index prefix lengths + UTC DateTime converters after the
         // full entity model is built (see MySqlModelCustomizer).
         options.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCustomizer, MySqlModelCustomizer>();
 
-        // Inlines EF.Parameter-wrapped collections as constants; Pomelo's
-        // parameter collection translation is broken (see
+        // Inlines EF.Parameter-wrapped collections as constants, so EF Core 10
+        // falls back to its default IN (@p1, @p2, ...) translation instead of
+        // the single JSON array parameter (see
         // MySqlQueryTranslationPreprocessorFactory).
         options.ReplaceService<Microsoft.EntityFrameworkCore.Query.IQueryTranslationPreprocessorFactory, MySqlQueryTranslationPreprocessorFactory>();
     }
@@ -86,17 +80,20 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
     {
         // utf8mb4 for full unicode support. NOPAD binary collation matches
         // SQLite BINARY semantics exactly: case-sensitive AND trailing-space
-        // sensitive. Plain utf8mb4_bin is PAD SPACE in MariaDB, which treats
-        // 'x' and 'x ' as duplicates in unique indexes - SQLite data contains
-        // such pairs. (MySQL 8 equivalent would be utf8mb4_0900_bin.)
+        // sensitive - plain utf8mb4_bin is PAD SPACE, which would treat 'x' and
+        // 'x ' as duplicates in unique indexes, and the SQLite data contains
+        // such pairs. MySQL 8.0 also ships utf8mb4_0900_bin, which has the same
+        // NO PAD semantics.
         modelBuilder.HasCharSet("utf8mb4");
-        modelBuilder.UseCollation("utf8mb4_nopad_bin");
+
+        // Fully qualified: Microsoft.EntityFrameworkCore also has a UseCollation.
+        MySQLModelBuilderExtensions.UseCollation(modelBuilder, "utf8mb4_nopad_bin");
 
         // NOTE: JellyfinDbContext invokes this hook BEFORE applying the
         // entity configurations, so the model is still empty here. All
         // entity-dependent adjustments (index prefix lengths, DateTime
-        // converters) live in MySqlModelFinalizingConvention, which runs
-        // when the model is complete (registered in ConfigureConventions).
+        // converters) live in MySqlModelCustomizer, which runs when the
+        // model is complete.
     }
 
     /// <inheritdoc/>
@@ -138,7 +135,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public Task RunShutdownTask(CancellationToken cancellationToken)
     {
-        return MySqlConnection.ClearAllPoolsAsync(cancellationToken);
+        return ClearConnectionPoolsAsync(cancellationToken);
     }
 
     /// <inheritdoc/>
@@ -161,21 +158,20 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
             $"--user={connectionBuilder.UserID} --single-transaction --routines --triggers " +
             $"--result-file=\"{backupFile}\" {connectionBuilder.Database}";
 
-        try
+        var tool = await FindAvailableToolAsync("mysqldump", "mariadb-dump", cancellationToken).ConfigureAwait(false);
+        if (tool is null)
         {
-            await RunProcessAsync("mariadb-dump", arguments, connectionBuilder.Password, cancellationToken).ConfigureAwait(false);
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            // Stock Jellyfin images do not ship the mariadb client tools.
+            // Stock Jellyfin images do not ship the MySQL client tools.
             // Skip the safety dump rather than blocking server migrations;
             // external databases should have their own backup regimen anyway.
             _logger.LogWarning(
-                "mariadb-dump is not available in this environment; skipping the pre-migration database backup. "
+                "Neither mysqldump nor mariadb-dump is available in this environment; skipping the pre-migration database backup. "
                 + "Take a manual dump of '{Database}' before upgrading if desired.",
                 connectionBuilder.Database);
             return key;
         }
+
+        await RunProcessAsync(tool, arguments, connectionBuilder.Password, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation("MySQL backup completed successfully: {BackupFile}", backupFile);
         return key;
@@ -184,7 +180,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public async Task RestoreBackupFast(string key, CancellationToken cancellationToken)
     {
-        await MySqlConnection.ClearAllPoolsAsync(cancellationToken).ConfigureAwait(false);
+        await ClearConnectionPoolsAsync(cancellationToken).ConfigureAwait(false);
 
         var connectionBuilder = GetConnectionBuilder();
         var backupFile = Path.Combine(_applicationPaths.DataPath, BackupFolderName, $"{key}_{connectionBuilder.Database}.sql");
@@ -200,7 +196,14 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
             $"--user={connectionBuilder.UserID} --database={connectionBuilder.Database} " +
             $"--execute=\"source {backupFile}\"";
 
-        await RunProcessAsync("mariadb", arguments, connectionBuilder.Password, cancellationToken).ConfigureAwait(false);
+        var tool = await FindAvailableToolAsync("mysql", "mariadb", cancellationToken).ConfigureAwait(false);
+        if (tool is null)
+        {
+            _logger.LogCritical("Neither the mysql nor the mariadb client is available; cannot restore backup {Key}", key);
+            return;
+        }
+
+        await RunProcessAsync(tool, arguments, connectionBuilder.Password, cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation("MySQL restore completed successfully from: {BackupFile}", backupFile);
     }
@@ -289,7 +292,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
                     + "Re-stamping {Count} plugin migration(s) as applied.",
                     allMigrations.Count);
 
-                var productVersion = typeof(DbContext).Assembly.GetName().Version?.ToString(3) ?? "9.0.0";
+                var productVersion = typeof(DbContext).Assembly.GetName().Version?.ToString(3) ?? "10.0.0";
                 foreach (var migrationId in allMigrations)
                 {
                     await context.Database.ExecuteSqlAsync(
@@ -306,14 +309,54 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
         }
     }
 
-    private static ServerVersion GetServerVersion(string connectionString)
+    private static async Task ClearConnectionPoolsAsync(CancellationToken cancellationToken)
     {
-        // MYSQL_SERVER_VERSION avoids a connection at startup/design time,
-        // e.g. "11.4.0-mariadb" or "8.0.36-mysql".
-        var configured = Environment.GetEnvironmentVariable("MYSQL_SERVER_VERSION");
-        return string.IsNullOrEmpty(configured)
-            ? ServerVersion.AutoDetect(connectionString)
-            : ServerVersion.Parse(configured);
+        // MySql.Data exposes pool clearing as an instance method, so a
+        // throwaway connection is used to reach the process-wide pools.
+        using var connection = new MySqlConnection();
+        await connection.ClearAllPoolsAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<string?> FindAvailableToolAsync(string primary, string fallback, CancellationToken cancellationToken)
+    {
+        foreach (var tool in new[] { primary, fallback })
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (await IsOnPathAsync(tool, cancellationToken).ConfigureAwait(false))
+            {
+                return tool;
+            }
+        }
+
+        return null;
+    }
+
+    private static async Task<bool> IsOnPathAsync(string fileName, CancellationToken cancellationToken)
+    {
+        var path = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        var extensions = OperatingSystem.IsWindows()
+            ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".EXE;.CMD;.BAT").Split(';', StringSplitOptions.RemoveEmptyEntries)
+            : [string.Empty];
+
+        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            foreach (var extension in extensions)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var fullPath = Path.Combine(directory.Trim(), fileName + extension);
+                if (File.Exists(fullPath))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private async Task RunProcessAsync(string fileName, string arguments, string? password, CancellationToken cancellationToken)
@@ -360,7 +403,7 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
 
     private void LogSafeConnectionString(MySqlConnectionStringBuilder connectionBuilder)
     {
-        var safeConnectionString = new MySqlConnectionStringBuilder(connectionBuilder.ToString()) { Password = string.Empty }.ToString();
+        var safeConnectionString = new MySqlConnectionStringBuilder(connectionBuilder.ConnectionString) { Password = string.Empty }.ConnectionString;
         _logger.LogInformation("MySQL connection string: {ConnectionString}", safeConnectionString);
     }
 
@@ -374,16 +417,36 @@ public sealed class MySqlDatabaseProvider : IJellyfinDatabaseProvider
             UserID = Environment.GetEnvironmentVariable("MYSQL_USER") ?? "jellyfin",
             Password = Environment.GetEnvironmentVariable("MYSQL_PASSWORD")
                 ?? throw new InvalidOperationException("MySQL connection not configured: set the ConnectionString in database.xml or the MYSQL_PASSWORD environment variable"),
-            CharacterSet = "utf8mb4",
             DefaultCommandTimeout = uint.Parse(Environment.GetEnvironmentVariable("MYSQL_COMMAND_TIMEOUT") ?? "30", CultureInfo.InvariantCulture)
         };
+
+        // MySql.Data exposes the character set through the connection string
+        // dictionary rather than a strongly typed property.
+        connectionBuilder["Character Set"] = "utf8mb4";
 
         var sslMode = Environment.GetEnvironmentVariable("MYSQL_SSLMODE");
         if (!string.IsNullOrEmpty(sslMode))
         {
-            connectionBuilder.SslMode = Enum.Parse<MySqlSslMode>(sslMode, ignoreCase: true);
+            connectionBuilder.SslMode = ParseSslMode(sslMode);
         }
 
         return connectionBuilder;
+    }
+
+    private static MySqlSslMode ParseSslMode(string value)
+    {
+        // MySql.Data has no "None" member (an unencrypted connection is
+        // "Disabled"), and MySQL clients traditionally spell it "disable"/"none".
+        return Enum.TryParse<MySqlSslMode>(value, ignoreCase: true, out var parsed)
+            ? parsed
+            : value.ToLowerInvariant() switch
+            {
+                "none" => MySqlSslMode.Disabled,
+                "verify-ca" or "verifyca" => MySqlSslMode.VerifyCA,
+                "verify-full" or "verifyfull" => MySqlSslMode.VerifyFull,
+                "required" or "require" => MySqlSslMode.Required,
+                "disabled" or "disable" => MySqlSslMode.Disabled,
+                _ => throw new InvalidOperationException($"Unknown MYSQL_SSLMODE value '{value}'. Use one of: Disabled, Preferred, Required, VerifyCA, VerifyFull.")
+            };
     }
 }

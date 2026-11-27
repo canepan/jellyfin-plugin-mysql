@@ -1,22 +1,22 @@
 # Build the plugin and bake it into the official Jellyfin image.
 #
-#   docker build -t jellyfin-mysql:10.11 .
+#   docker build -t jellyfin-mysql:12.1 .
 #
 # Generate EF Core migrations BEFORE building (they compile into the DLL):
 #   ./generate-migration.sh InitialCreate
-FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
 COPY Jellyfin.Plugin.MySql/ ./Jellyfin.Plugin.MySql/
 RUN dotnet publish Jellyfin.Plugin.MySql/Jellyfin.Plugin.MySql.csproj -c Release -o /out
 
-# --- final image: official Jellyfin + plugin + mariadb client tools ---
-FROM jellyfin/jellyfin:10.11
+# --- final image: official Jellyfin + plugin + mysql client tools ---
+FROM jellyfin/jellyfin:12.1
 
-# mariadb-dump/mariadb are used by the provider's backup/restore support;
+# mysql/mysqldump are used by the provider's backup/restore support;
 # xmlstarlet is used by the entrypoint to sanity-check database.xml
 RUN apt-get update \
- && apt-get install -y --no-install-recommends mariadb-client xmlstarlet \
+ && apt-get install -y --no-install-recommends default-mysql-client xmlstarlet \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /out/ /jellyfin-mysql/plugin/

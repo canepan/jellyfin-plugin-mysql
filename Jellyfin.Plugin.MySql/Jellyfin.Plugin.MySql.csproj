@@ -1,35 +1,55 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>Jellyfin.Plugin.MySql</RootNamespace>
     <Nullable>enable</Nullable>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <!-- Keep in sync with the release tag (vX.Y.Z), build.yaml and meta.json;
          shows up in the server log as "Loaded plugin: MySQL Database X.Y.Z.0" -->
-    <Version>1.0.1.0</Version>
-    <AssemblyVersion>1.0.1.0</AssemblyVersion>
-    <FileVersion>1.0.1.0</FileVersion>
+    <Version>2.0.0.0</Version>
+    <AssemblyVersion>2.0.0.0</AssemblyVersion>
+    <FileVersion>2.0.0.0</FileVersion>
+    <NoWarn>$(NoWarn);NU1603</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Jellyfin server packages: must match the server version the plugin runs in -->
-    <PackageReference Include="Jellyfin.Controller" Version="10.11.11" PrivateAssets="all" />
-    <PackageReference Include="Jellyfin.Model" Version="10.11.11" PrivateAssets="all" />
+    <PackageReference Include="Jellyfin.Controller" Version="12.1.0" PrivateAssets="all" />
+    <PackageReference Include="Jellyfin.Model" Version="12.1.0" PrivateAssets="all" />
 
-    <!-- MySQL/MariaDB EF Core provider (ships with the plugin) -->
-    <PackageReference Include="Pomelo.EntityFrameworkCore.MySql" Version="9.0.0" />
-    <PackageReference Include="MySqlConnector" Version="2.4.0" />
+    <!-- MySQL EF Core provider (ships with the plugin).
+         Oracle's official provider: supports MySQL 8.x only, no MariaDB.
+         License: GPL-2.0-only WITH Universal-FOSS-exception-1.0 -->
+    <PackageReference Include="MySql.EntityFrameworkCore" Version="10.0.0-rc" />
+    <PackageReference Include="MySql.Data" Version="9.5.0" />
 
-    <!-- Provided by the Jellyfin host at runtime -->
-    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="9.0.11" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="9.0.11" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Abstractions" Version="9.0.11" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="9.0.11" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="9.0.11">
+    <!-- Provided by the Jellyfin host at runtime. The provider's own nuspec asks
+         for a 10.0.0-rc1 preview, but the host ships 10.0.11; pinning the stable
+         version here resolves upwards and keeps a single EF Core on disk. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.11" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.11" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Abstractions" Version="10.0.11" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.11" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.11">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The generated migrations/snapshot reference the provider's model builder
+         extensions, but EF Core only adds usings for namespaces it knows about
+         and MySQL's are not among them. Aliasing the individual types keeps
+         "dotnet ef migrations add" output compiling without post-editing, while
+         leaving the namespaces themselves out of scope - importing them would
+         make UseCollation ambiguous with the relational one. -->
+    <Using Include="MySql.EntityFrameworkCore.Extensions.MySQLModelBuilderExtensions" Alias="MySQLModelBuilderExtensions" />
+    <Using Include="MySql.EntityFrameworkCore.Extensions.MySQLPropertyBuilderExtensions" Alias="MySQLPropertyBuilderExtensions" />
+    <Using Include="MySql.EntityFrameworkCore.Extensions.MySQLKeyBuilderExtensions" Alias="MySQLKeyBuilderExtensions" />
+    <Using Include="MySql.EntityFrameworkCore.Extensions.MySqlIndexBuilderExtensions" Alias="MySqlIndexBuilderExtensions" />
+    <Using Include="MySql.EntityFrameworkCore.Extensions.MySQLDbFunctionsExtensions" Alias="MySQLDbFunctionsExtensions" />
+    <Using Include="MySql.EntityFrameworkCore.Metadata.MySQLValueGenerationStrategy" Alias="MySQLValueGenerationStrategy" />
   </ItemGroup>
 
 </Project>

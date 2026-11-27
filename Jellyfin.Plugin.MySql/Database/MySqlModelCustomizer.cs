@@ -18,9 +18,11 @@ namespace Jellyfin.Plugin.MySql.Database;
 /// </summary>
 internal sealed class MySqlModelCustomizer : ModelCustomizer
 {
-    private const int MaxIndexBytes = 3000; // headroom below InnoDB's 3072 limit
-    private const int BytesPerChar = 4;     // utf8mb4
-    private const int GuidBytes = 36;       // Guids map to char(36)
+    private const int MaxKeyBytes = 3000; // headroom below InnoDB's 3072 limit
+    private const int BytesPerChar = 4;   // utf8mb4
+    private const int GuidChars = 36;     // Guids map to char(36)
+    private const int NonStringColumnBytes = 8; // int/long/bool/DateTime/enum: safe upper bound
+    private const int MinBudgetChars = 32;
 
     public MySqlModelCustomizer(ModelCustomizerDependencies dependencies)
         : base(dependencies)
@@ -33,11 +35,17 @@ internal sealed class MySqlModelCustomizer : ModelCustomizer
         base.Customize(modelBuilder, context);
 
         var entityCount = 0;
-        var prefixedIndexes = 0;
+        var boundedStringCount = 0;
 
         foreach (var entityType in modelBuilder.Model.GetEntityTypes())
         {
             entityCount++;
+
+            // Keys and indexes are capped before the columns are typed: an
+            // indexed string column has to be a bounded varchar, because
+            // InnoDB cannot index a TEXT/BLOB column at all (prefix indexes are
+            // not supported by the MySQL provider's migrations generator).
+            var budgets = CollectKeyBudgets(entityType);
 
             foreach (var property in entityType.GetProperties())
             {
@@ -50,165 +58,106 @@ internal sealed class MySqlModelCustomizer : ModelCustomizer
                             v => DateTime.SpecifyKind(v, DateTimeKind.Utc)));
                 }
 
-                // SQLite does not enforce string lengths, so real Jellyfin data
-                // routinely exceeds the model's declared max lengths (and
-                // Pomelo's varchar(255) default for indexed strings). Store
-                // strings as longtext to match SQLite semantics - except key
-                // and FK columns (MySQL requires varchar there) and enum-name
-                // columns (Type/MediaType), which are short by construction
-                // and are compared against collection parameters: Pomelo's
-                // JSON_TABLE translation cannot infer element type mappings
-                // from longtext columns, breaking queries like /Items/Resume.
-                if (property.ClrType == typeof(string)
-                    && !property.GetContainingKeys().Any()
-                    && !property.GetContainingForeignKeys().Any())
-                {
-                    if (property.Name is "Type" or "MediaType")
-                    {
-                        if (property.GetMaxLength() is null)
-                        {
-                            property.SetMaxLength(128);
-                        }
-                    }
-                    else
-                    {
-                        property.SetColumnType("longtext");
-                    }
-                }
-            }
-
-            // String columns inside primary/alternate keys cannot be longtext
-            // (InnoDB keys cannot use prefixed TEXT), so they stay varchar -
-            // but Pomelo's 255 default is too short for real data (e.g.
-            // PeopleBaseItemMap.Role). Give them the largest length the key's
-            // 3072-byte budget allows.
-            foreach (var key in entityType.GetKeys())
-            {
-                var keyProperties = key.Properties;
-                var keyStringPositions = new List<int>();
-                var keyNonStringBytes = 0;
-                for (var i = 0; i < keyProperties.Count; i++)
-                {
-                    var clrType = Nullable.GetUnderlyingType(keyProperties[i].ClrType) ?? keyProperties[i].ClrType;
-                    if (clrType == typeof(string))
-                    {
-                        keyStringPositions.Add(i);
-                    }
-                    else if (clrType == typeof(Guid))
-                    {
-                        keyNonStringBytes += GuidBytes;
-                    }
-                    else
-                    {
-                        keyNonStringBytes += 8;
-                    }
-                }
-
-                if (keyStringPositions.Count == 0)
+                if (property.ClrType != typeof(string))
                 {
                     continue;
                 }
 
-                var keyBudgetChars = Math.Max(32, (MaxIndexBytes - keyNonStringBytes) / BytesPerChar / keyStringPositions.Count);
-                foreach (var i in keyStringPositions)
+                if (budgets.TryGetValue(property.Name, out var budget))
                 {
-                    var maxLength = keyProperties[i].GetMaxLength();
-                    if (maxLength is null || maxLength > keyBudgetChars)
+                    // Referenced by a key or index: bound it to the share of the
+                    // key's byte budget that this column gets.
+                    if (property.GetMaxLength() is null || property.GetMaxLength() > budget)
                     {
-                        keyProperties[i].SetMaxLength(keyBudgetChars);
+                        property.SetMaxLength(budget);
+                    }
+
+                    // Drop any explicit column type so the provider emits the
+                    // varchar(n) that matches the length.
+                    property.SetColumnType(null);
+                    boundedStringCount++;
+                }
+                else if (property.GetContainingKeys().Any() || property.GetContainingForeignKeys().Any())
+                {
+                    // Key/FK column that the budget pass did not reach (no
+                    // strings to share a budget with): keep it as a varchar.
+                    property.SetColumnType(null);
+                }
+                else if (property.Name is "Type" or "MediaType")
+                {
+                    // Enum names, short by construction, but compared against
+                    // collection parameters - they must stay a bounded varchar
+                    // so the provider can infer the element type mapping.
+                    if (property.GetMaxLength() is null)
+                    {
+                        property.SetMaxLength(128);
                     }
                 }
-            }
-
-            // InnoDB cannot index text columns without a prefix length, and
-            // caps index keys at 3072 bytes. Budget each index: every text
-            // column gets a prefix; varchar columns get one only if they
-            // exceed their share.
-            foreach (var index in entityType.GetIndexes())
-            {
-                if (ApplyPrefixLengths(index))
+                else
                 {
-                    prefixedIndexes++;
+                    // SQLite does not enforce string lengths, so real Jellyfin
+                    // data routinely exceeds the model's declared max lengths.
+                    // Not indexed, so longtext is safe and lossless.
+                    property.SetColumnType("longtext");
                 }
             }
         }
 
         Console.Error.WriteLine(
-            $"[Jellyfin.Plugin.MySql] Model customized: {entityCount} entities, {prefixedIndexes} indexes got prefix lengths.");
+            $"[Jellyfin.Plugin.MySql] Model customized: {entityCount} entities, {boundedStringCount} indexed string columns bounded to fit InnoDB's key limit.");
     }
 
-    private static bool ApplyPrefixLengths(IMutableIndex index)
+    /// <summary>
+    /// Works out, per string column, the largest length that keeps every key
+    /// and index referencing it inside <see cref="MaxKeyBytes"/>.
+    /// </summary>
+    private static Dictionary<string, int> CollectKeyBudgets(IReadOnlyEntityType entityType)
     {
-        // Effective indexable length for varchar columns kept by the
-        // key/FK guard (Pomelo defaults unbounded indexed strings to 255).
-        const int PomeloDefaultIndexedStringLength = 255;
+        var budgets = new Dictionary<string, int>(StringComparer.Ordinal);
 
-        var properties = index.Properties;
-        var stringPositions = new List<int>();
-        var mandatoryPrefix = new bool[properties.Count]; // text columns MUST have one
-        var effectiveChars = new int[properties.Count];
-        var nonStringBytes = 0;
-        for (var i = 0; i < properties.Count; i++)
+        var keyAndIndexProperties = entityType.GetKeys().Select(k => (IReadOnlyList<IReadOnlyProperty>)k.Properties)
+            .Concat(entityType.GetIndexes().Select(i => (IReadOnlyList<IReadOnlyProperty>)i.Properties));
+
+        foreach (var properties in keyAndIndexProperties)
         {
-            var clrType = Nullable.GetUnderlyingType(properties[i].ClrType) ?? properties[i].ClrType;
-            if (clrType == typeof(string))
+            var stringNames = new List<string>();
+            var nonStringBytes = 0;
+
+            foreach (var property in properties)
             {
-                stringPositions.Add(i);
-                var columnType = properties[i].GetColumnType();
-                if (columnType is not null && columnType.Contains("text", StringComparison.OrdinalIgnoreCase))
+                var clrType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+                if (clrType == typeof(string))
                 {
-                    mandatoryPrefix[i] = true;
-                    effectiveChars[i] = int.MaxValue;
+                    stringNames.Add(property.Name);
+                }
+                else if (clrType == typeof(Guid))
+                {
+                    // char(36) under utf8mb4 - bytes, not characters.
+                    nonStringBytes += GuidChars * BytesPerChar;
                 }
                 else
                 {
-                    effectiveChars[i] = properties[i].GetMaxLength() ?? PomeloDefaultIndexedStringLength;
+                    nonStringBytes += NonStringColumnBytes;
                 }
             }
-            else if (clrType == typeof(Guid))
-            {
-                nonStringBytes += GuidBytes;
-            }
-            else
-            {
-                nonStringBytes += 8; // int/long/bool/DateTime/enum: safe upper bound
-            }
-        }
 
-        if (stringPositions.Count == 0)
-        {
-            return false;
-        }
-
-        // Split the byte budget among the string columns. Text columns always
-        // get a prefix (InnoDB cannot index them otherwise); varchar columns
-        // only when they exceed their share.
-        var budgetCharsPerString = Math.Max(32, (MaxIndexBytes - nonStringBytes) / BytesPerChar / stringPositions.Count);
-        var prefixLengths = new int[properties.Count];
-        var needsPrefix = false;
-        foreach (var i in stringPositions)
-        {
-            if (mandatoryPrefix[i] || effectiveChars[i] > budgetCharsPerString)
+            if (stringNames.Count == 0)
             {
-                prefixLengths[i] = budgetCharsPerString;
-                needsPrefix = true;
+                continue;
+            }
+
+            var budget = Math.Max(MinBudgetChars, (MaxKeyBytes - nonStringBytes) / BytesPerChar / stringNames.Count);
+
+            // A column can appear in several keys/indexes; honour the tightest.
+            foreach (var name in stringNames)
+            {
+                if (!budgets.TryGetValue(name, out var existing) || budget < existing)
+                {
+                    budgets[name] = budget;
+                }
             }
         }
 
-        if (!needsPrefix)
-        {
-            return false;
-        }
-
-        if (index.IsUnique)
-        {
-            Console.Error.WriteLine(
-                $"[Jellyfin.Plugin.MySql] WARNING: unique index on {index.DeclaringEntityType.DisplayName()} " +
-                $"({string.Join(", ", properties.Select(p => p.Name))}) uses a {budgetCharsPerString}-char prefix; " +
-                "uniqueness is enforced on the prefix only.");
-        }
-
-        index.SetPrefixLength(prefixLengths);
-        return true;
+        return budgets;
     }
 }
